@@ -1,28 +1,29 @@
-# 拾影 · 本地抖音视频下载
+# 拾影 · 本地短视频下载工具
+
+本地运行、无第三方解析服务的视频下载工具，支持抖音（视频、图集、实况图）、微博、Instagram、YouTube（多档清晰度、仅音频提取）。数据只保存在本机，不依赖 Node.js、浏览器驱动或 FFmpeg。
 
 依据 `code_artifact.md` 的架构实现，界面参考 Videdown 的顶部导航、居中输入、任务队列和底部路径栏。原方案作为参考资料保留，实际实现与修正见 `REVIEW.md`。
 
 ## 启动
 
-当前机器的项目虚拟环境与依赖已经安装。双击 **start.cmd**，再打开 **http://127.0.0.1:8765**。关闭终端或按 Ctrl+C 停止。
-
-也可在 PowerShell 中运行：
+克隆仓库并准备环境（Python 3.11+）：
 
 ```powershell
-cd E:\chatbox_workspace\tik_vid
-.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8765
-```
-
-如端口已占用，直接访问现有服务，或修改 `--port`。请保持绑定 `127.0.0.1`，本工具按本机使用设计。
-
-在另一台机器重建环境（Python 3.11+）：
-
-```powershell
+git clone https://github.com/pandabrohhh-create/tik_vid.git
+cd tik_vid
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --no-cache-dir -r backend\requirements.lock.txt
 ```
 
-`requirements.lock.txt` 是本机已验证版本；`requirements.txt` 是兼容范围。依赖全部安装到本目录 `.venv`。运行时无 Node.js、浏览器驱动或 FFmpeg 依赖，也不读取其他软件的浏览器资料。
+启动：双击 **start.cmd**，或者在 PowerShell 中运行：
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8765
+```
+
+然后打开 **http://127.0.0.1:8765**。关闭终端或按 Ctrl+C 停止。如端口已占用，直接访问现有服务，或修改 `--port`。请保持绑定 `127.0.0.1`，本工具按本机使用设计。
+
+`requirements.lock.txt` 是已验证版本；`requirements.txt` 是兼容范围。依赖全部安装到本目录 `.venv`。运行时无 Node.js、浏览器驱动或 FFmpeg 依赖，也不读取其他软件的浏览器资料。
 
 ## 使用
 
@@ -76,3 +77,11 @@ node --check frontend\app.js
 ```
 
 本工具按本机直连配置，不继承环境代理；网络必须能够访问抖音及其媒体域名。暂不包含断点续传、并发分片、HLS/DASH 合并、批量主页采集或其他平台适配。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
+
+## 免责声明
+
+本工具仅供个人学习、研究与备份自己有权访问的内容使用。请遵守各平台的服务条款和当地法律法规，尊重原作者版权，请勿用于商业用途或大规模抓取。因使用本工具产生的任何后果由使用者自行承担。
