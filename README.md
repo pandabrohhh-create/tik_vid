@@ -9,7 +9,7 @@
 也可在 PowerShell 中运行：
 
 ```powershell
-cd E:\DSH_WSP\tik_vid
+cd E:\chatbox_workspace\tik_vid
 .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8765
 ```
 

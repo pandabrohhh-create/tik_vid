@@ -8,8 +8,9 @@ import httpx
 DOUYIN_PAGE_DOMAINS = ('douyin.com', 'iesdouyin.com', 'amemv.com')
 WEIBO_PAGE_DOMAINS = ('weibo.com', 'weibo.cn', 't.cn')
 INSTAGRAM_PAGE_DOMAINS = ('instagram.com', 'instagr.am')
+YOUTUBE_PAGE_DOMAINS = ('youtube.com', 'youtu.be', 'music.youtube.com')
 
-PAGE_DOMAINS = DOUYIN_PAGE_DOMAINS + WEIBO_PAGE_DOMAINS + INSTAGRAM_PAGE_DOMAINS
+PAGE_DOMAINS = DOUYIN_PAGE_DOMAINS + WEIBO_PAGE_DOMAINS + INSTAGRAM_PAGE_DOMAINS + YOUTUBE_PAGE_DOMAINS
 MEDIA_DOMAINS = PAGE_DOMAINS + (
     'douyinvod.com', 'douyinpic.com', 'byteimg.com',
     'bytecdn.cn', 'bytecdn.com', 'pstatp.com', 'snssdk.com', 'ibytedtos.com',
@@ -17,10 +18,12 @@ MEDIA_DOMAINS = PAGE_DOMAINS + (
     'ixigua.com', 'zjcdn.com', 'bytegoofy.com', 'sjxydc.com', 'ydycdn.cn',
     'sinaimg.cn', 'sinaimg.com', 'weibocdn.com', 'weibocdn.cn',
     'cdninstagram.com', 'fbcdn.net',
+    'googlevideo.com', 'ytimg.com', 'ggpht.com', 'youtube-nocookie.com',
 )
 
 WEIBO_ALL_DOMAINS = WEIBO_PAGE_DOMAINS + ('sinaimg.cn', 'sinaimg.com', 'weibocdn.com', 'weibocdn.cn')
 INSTAGRAM_ALL_DOMAINS = INSTAGRAM_PAGE_DOMAINS + ('cdninstagram.com', 'fbcdn.net')
+YOUTUBE_ALL_DOMAINS = YOUTUBE_PAGE_DOMAINS + ('googlevideo.com', 'ytimg.com', 'ggpht.com', 'youtube-nocookie.com')
 
 # Transparent TUN proxies (Clash / Mihomo / sing-box) return Fake-IP addresses
 # for allowed public domains instead of real upstream IPs.
@@ -51,6 +54,8 @@ def detect_platform(url):
         return 'weibo'
     if allowed_host(host, INSTAGRAM_PAGE_DOMAINS):
         return 'instagram'
+    if allowed_host(host, YOUTUBE_PAGE_DOMAINS):
+        return 'youtube'
     return None
 
 
@@ -59,6 +64,8 @@ def referer_for(host):
         return 'https://weibo.com/'
     if allowed_host(host, INSTAGRAM_ALL_DOMAINS):
         return 'https://www.instagram.com/'
+    if allowed_host(host, YOUTUBE_ALL_DOMAINS):
+        return 'https://www.youtube.com/'
     return 'https://www.douyin.com/'
 
 
@@ -72,7 +79,7 @@ def validate_url(url, media=False):
         valid_port = False
     if (parsed.scheme not in ('http', 'https') or not valid_port or parsed.username
             or parsed.password or not allowed_host(host, MEDIA_DOMAINS if media else PAGE_DOMAINS)):
-        raise ValueError('仅支持抖音、微博、Instagram 作品链接及受信任媒体域名' + (f'（未支持的域名：{host}）' if media else ''))
+        raise ValueError('仅支持抖音、微博、Instagram、YouTube 作品链接及受信任媒体域名' + (f'（未支持的域名：{host}）' if media else ''))
     return host
 
 
@@ -88,9 +95,14 @@ class Network:
         self.client = httpx.AsyncClient(transport=transport, follow_redirects=False,
             timeout=httpx.Timeout(20, connect=8), trust_env=False,
             limits=httpx.Limits(max_connections=12, max_keepalive_connections=8))
+        # YouTube (and its googlevideo/ytimg CDNs) often requires the user's system/env proxy.
+        self.proxy_client = httpx.AsyncClient(transport=transport, follow_redirects=False,
+            timeout=httpx.Timeout(30, connect=10), trust_env=transport is None,
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=8))
 
     async def close(self):
         await self.client.aclose()
+        await self.proxy_client.aclose()
 
     async def open(self, url, cfg, media=False, stop_at=None, byte_range=None,
                    extra_headers=None, method='GET', data=None, params=None):
@@ -99,7 +111,8 @@ class Network:
         current_params = params
         for _ in range(6):
             host = validate_url(url, media)
-            if self.check_dns:
+            use_proxy = allowed_host(host, YOUTUBE_ALL_DOMAINS)
+            if self.check_dns and not use_proxy:
                 await public_dns(host)
             headers = {'User-Agent': cfg['user_agent'], 'Referer': referer_for(host),
                        'Accept': '*/*', 'Accept-Encoding': 'identity'}
@@ -120,9 +133,14 @@ class Network:
                 headers['Cookie'] = cfg['weibo_cookie']
             elif allowed_host(host, ('instagram.com',)) and cfg.get('instagram_cookie'):
                 headers['Cookie'] = cfg['instagram_cookie']
-            req = self.client.build_request(current_method, url, headers=headers,
+            elif allowed_host(host, ('youtube.com', 'music.youtube.com')) and cfg.get('youtube_cookie'):
+                raw_yt = cfg['youtube_cookie']
+                if '\n' not in raw_yt and '\r' not in raw_yt:
+                    headers['Cookie'] = raw_yt
+            http_client = self.proxy_client if use_proxy else self.client
+            req = http_client.build_request(current_method, url, headers=headers,
                                             data=current_data, params=current_params)
-            response = await self.client.send(req, stream=True)
+            response = await http_client.send(req, stream=True)
             if response.is_redirect:
                 location = response.headers.get('location')
                 await response.aclose()

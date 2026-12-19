@@ -12,6 +12,7 @@ from .instagram import instagram_shortcode, parse_instagram
 from .mp4 import inspect_bytes, inspect_ranges
 from .network import detect_platform, validate_url
 from .weibo import parse_weibo, weibo_id
+from .youtube import parse_youtube, youtube_id
 
 SHARE_USER_AGENT = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
     'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')
@@ -25,7 +26,7 @@ def extract_url(text):
             return url
         except ValueError:
             continue
-    raise ValueError('请粘贴抖音、微博或 Instagram 作品链接')
+    raise ValueError('请粘贴抖音、微博、Instagram 或 YouTube 作品链接')
 
 
 def video_id(url):
@@ -43,6 +44,8 @@ def video_id(url):
 def urls(address, playback=False):
     if isinstance(address, str):
         candidates = [address]
+    elif isinstance(address, list):
+        candidates = address
     elif isinstance(address, dict):
         candidates = address.get('url_list', address.get('urlList', []))
     else:
@@ -57,15 +60,19 @@ def urls(address, playback=False):
         parsed = urlsplit(value)
         if playback and parsed.path == '/aweme/v1/playwm/' and parsed.hostname in ('aweme.snssdk.com', 'www.iesdouyin.com'):
             query = parse_qs(parsed.query)
-            if query.get('video_id'):
-                # The mobile share page points to a watermarked 720p redirect.
-                # Request the normal playback endpoint, preserving its media ID.
-                query.pop('logo_name', None)
-                # "1080p" can be a misleading server-side preset: in the supplied
-                # real test it returned 576x1024 while original returned 720x1280.
-                # The query name alone is never exposed as proof of original quality.
-                query['ratio'] = ['original']
-                value = urlunsplit(('https', parsed.netloc, '/aweme/v1/play/', urlencode(query, doseq=True), ''))
+            vid_param = (query.get('video_id') or [''])[0]
+            if vid_param:
+                if _audio_ext_from_url(vid_param):
+                    value = vid_param
+                else:
+                    # The mobile share page points to a watermarked 720p redirect.
+                    # Request the normal playback endpoint, preserving its media ID.
+                    query.pop('logo_name', None)
+                    # "1080p" can be a misleading server-side preset: in the supplied
+                    # real test it returned 576x1024 while original returned 720x1280.
+                    # The query name alone is never exposed as proof of original quality.
+                    query['ratio'] = ['original']
+                    value = urlunsplit(('https', parsed.netloc, '/aweme/v1/play/', urlencode(query, doseq=True), ''))
         try:
             validate_url(value, media=True)
             # Do not claim watermarked download_addr resources as clean playback.
@@ -122,14 +129,55 @@ def hydration(page, wanted):
     return None
 
 
+AUDIO_URL_EXTS = {'.mp3': 'mp3', '.m4a': 'm4a', '.aac': 'm4a', '.ogg': 'ogg', '.opus': 'ogg', '.webm': 'webm'}
+
+
+def _audio_ext_from_url(url):
+    path = urlsplit(url).path.lower()
+    for suffix, ext in AUDIO_URL_EXTS.items():
+        if path.endswith(suffix):
+            return ext
+    return None
+
+
 def normalize(item, source, final):
     video = item.get('video') or {}
     variants = []
     seen = set()
+    audios = []
+    seen_audio = set()
 
-    def add(address, bitrate=0, gear='', codec=''):
+    def add_audio(address, label='原生配乐'):
+        candidates = urls(address)
+        if not candidates or candidates[0] in seen_audio:
+            return
+        ext = _audio_ext_from_url(candidates[0])
+        if not ext:
+            return
+        seen_audio.add(candidates[0])
+        codec = {'mp3': 'MP3', 'm4a': 'AAC', 'ogg': 'OGG', 'webm': 'Opus'}.get(ext, ext.upper())
+        addr = address if isinstance(address, dict) else {}
+        audios.append({
+            'url': candidates[0],
+            'backup_urls': candidates[1:],
+            'width': 0,
+            'height': 0,
+            'bitrate': 0,
+            'size_bytes': integer(addr.get('data_size')),
+            'codec': codec,
+            'gear': 'native_audio',
+            'ext': ext,
+            'item_label': f'{label} ({ext.upper()}·直下)',
+            'extract_audio': False,
+            'multi_clip': False,
+        })
+
+    def add(address, bitrate=0, gear='', codec='', item_label=''):
         candidates = urls(address, playback=True)
         if not candidates or candidates[0] in seen:
+            return
+        if _audio_ext_from_url(candidates[0]):
+            add_audio(address, label='原生配乐')
             return
         seen.add(candidates[0])
         addr = address if isinstance(address, dict) else {}
@@ -141,11 +189,14 @@ def normalize(item, source, final):
         # page describe the work, not proof of the returned file's resolution.
         if redirected:
             width = height = 0
-        variants.append({'url': candidates[0], 'backup_urls': candidates[1:], 'width': width,
+        variant = {'url': candidates[0], 'backup_urls': candidates[1:], 'width': width,
             'height': height, 'bitrate': integer(bitrate), 'size_bytes': integer(addr.get('data_size')),
             'codec': codec or '未知', 'gear': str(gear), 'ext': 'mp4',
             'via_playback_endpoint': redirected,
-            'platform_original': 'original' in str(gear).lower() or 'origin' == str(gear).lower()})
+            'platform_original': 'original' in str(gear).lower() or 'origin' == str(gear).lower()}
+        if item_label:
+            variant['item_label'] = item_label
+        variants.append(variant)
 
     for rate in video.get('bit_rate', video.get('bitRate', [])) or []:
         for key, codec in (('play_addr', ''), ('play_addr_265', 'HEVC'), ('play_addr_h264', 'H.264'),
@@ -172,8 +223,8 @@ def normalize(item, source, final):
                 add({'url_list': ['https://aweme.snssdk.com/aweme/v1/play/?' +
                     urlencode({'video_id': uri, 'ratio': ratio, 'line': '0'})]}, gear=gear)
             break
-    variants.sort(key=lambda v: (v['width'] * v['height'], v['bitrate'], v['size_bytes']), reverse=True)
     images = []
+    live_idx = 0
     for image in item.get('images') or []:
         preview_candidates = urls(image.get('display_image', {})) or urls(image.get('thumbnail', {}))
         candidates = (urls(image.get('download_url_list', [])) or urls(image.get('origin_image', {}))
@@ -182,15 +233,64 @@ def normalize(item, source, final):
             images.append({'url': candidates[0], 'backup_urls': candidates[1:],
                            'preview_url': preview_candidates[0] if preview_candidates else candidates[0], 'ext': 'jpg',
                            'width': integer(image.get('width')), 'height': integer(image.get('height'))})
+        live_vid = image.get('video')
+        if isinstance(live_vid, dict):
+            live_candidates = []
+            for rate in live_vid.get('bit_rate') or []:
+                for key, codec in (('play_addr', ''), ('play_addr_265', 'HEVC'), ('play_addr_h264', 'H.264')):
+                    addr = rate.get(key)
+                    cands = [u for u in urls(addr) if not _audio_ext_from_url(u)]
+                    if cands and isinstance(addr, dict):
+                        live_candidates.append((
+                            integer(addr.get('width') or live_vid.get('width')),
+                            integer(addr.get('height') or live_vid.get('height')),
+                            integer(rate.get('bit_rate')),
+                            integer(addr.get('data_size')),
+                            cands,
+                            codec or ('HEVC' if rate.get('is_bytevc1') or rate.get('is_h265') else 'H.264'),
+                        ))
+            for key, codec in (('play_addr', ''), ('play_addr_h264', 'H.264'), ('play_addr_265', 'HEVC')):
+                addr = live_vid.get(key)
+                cands = [u for u in urls(addr) if not _audio_ext_from_url(u)]
+                if cands and isinstance(addr, dict):
+                    live_candidates.append((
+                        integer(addr.get('width') or live_vid.get('width')),
+                        integer(addr.get('height') or live_vid.get('height')),
+                        0,
+                        integer(addr.get('data_size')),
+                        cands,
+                        codec or 'H.264',
+                    ))
+            if live_candidates:
+                live_candidates.sort(key=lambda x: (x[0] * x[1], x[2], x[3]), reverse=True)
+                w, h, br, sz, cands, codec = live_candidates[0]
+                if cands[0] not in seen:
+                    live_idx += 1
+                    seen.add(cands[0])
+                    variants.append({
+                        'url': cands[0], 'backup_urls': cands[1:],
+                        'width': w, 'height': h, 'bitrate': br, 'size_bytes': sz,
+                        'codec': codec, 'gear': 'livephoto', 'ext': 'mp4',
+                        'via_playback_endpoint': False, 'platform_original': False,
+                        'item_label': f'实况视频 {live_idx}',
+                    })
+    variants.sort(key=lambda v: (v['width'] * v['height'], v['bitrate'], v['size_bytes']), reverse=True)
+    if images:
+        music = item.get('music') or {}
+        if isinstance(music, dict) and music.get('play_url'):
+            add_audio(music['play_url'], label='原生配乐')
     author = item.get('author') or {}
     cover = urls(video.get('origin_cover')) or urls(video.get('cover'))
-    if not variants and not images:
+    if not cover and images:
+        cover = [images[0]['preview_url']]
+    if not variants and not images and not audios:
         raise ValueError('作品数据中没有可下载的播放资源，可能需要更新 Cookie 或解析器')
+    media_type = 'mixed' if (variants and images) else ('images' if images else 'video')
     return {'platform': 'douyin', 'platform_name': '抖音',
             'video_id': str(item.get('aweme_id', item.get('awemeId', video_id(final) or ''))),
             'source_url': source, 'final_url': final, 'title': item.get('desc') or '未命名作品',
             'author': author.get('nickname') or '未知作者', 'cover_url': cover[0] if cover else None,
-            'media_type': 'images' if images else 'video', 'videos': variants, 'images': images,
+            'media_type': media_type, 'videos': variants, 'audios': audios, 'images': images,
             'quality_note': '最佳可用为当前接口返回的最高规格；不等同于作者上传源文件。资源直接保存，不转码。'}
 
 
@@ -237,6 +337,73 @@ def ytdlp_extract(canonical, cfg):
         'quality_note': '最佳可用为当前接口返回的最高规格；不等同于作者上传源文件。资源直接保存，不转码。'}
 
 
+def ensure_audio_options(result):
+    if not isinstance(result, dict):
+        return result
+    existing = result.get('audios')
+    if isinstance(existing, list) and existing:
+        return result
+    videos = result.get('videos') or []
+    if not videos:
+        result['audios'] = []
+        return result
+
+    audios = []
+    clip_groups = OrderedDict()
+    for v in videos:
+        label = str(v.get('item_label') or '')
+        match = re.match(r'^((?:实况视频|轮播视频|视频)\s*\d+)', label)
+        if v.get('gear') == 'livephoto' or match:
+            clip_key = match.group(1) if match else label or v['url']
+            if clip_key not in clip_groups:
+                clip_groups[clip_key] = v
+
+    if clip_groups:
+        for clip_key, src in clip_groups.items():
+            ext = 'webm' if src.get('ext') == 'webm' else 'm4a'
+            if clip_key.startswith('实况视频'):
+                audio_label = clip_key.replace('实况视频', '实况音频', 1) + f' ({ext.upper()}·提取)'
+            elif clip_key.startswith('轮播视频'):
+                audio_label = clip_key.replace('轮播视频', '轮播音频', 1) + f' ({ext.upper()}·提取)'
+            else:
+                audio_label = f'{clip_key} 纯音频 ({ext.upper()}·提取)'
+            audios.append({
+                'url': src['url'],
+                'backup_urls': list(src.get('backup_urls') or []),
+                'width': 0,
+                'height': 0,
+                'bitrate': 0,
+                'size_bytes': 0,
+                'duration_seconds': src.get('duration_seconds', 0),
+                'codec': '原音轨',
+                'gear': 'audio_extract',
+                'ext': ext,
+                'item_label': audio_label,
+                'extract_audio': True,
+                'multi_clip': True,
+            })
+    else:
+        best = videos[0]
+        ext = 'webm' if best.get('ext') == 'webm' else 'm4a'
+        audios.append({
+            'url': best['url'],
+            'backup_urls': list(best.get('backup_urls') or []),
+            'width': 0,
+            'height': 0,
+            'bitrate': 0,
+            'size_bytes': 0,
+            'duration_seconds': best.get('duration_seconds', 0),
+            'codec': '原音轨',
+            'gear': 'audio_extract',
+            'ext': ext,
+            'item_label': f'纯音频 ({ext.upper()}·提取)',
+            'extract_audio': True,
+            'multi_clip': False,
+        })
+    result['audios'] = audios
+    return result
+
+
 class Parser:
     def __init__(self, network):
         self.network = network
@@ -255,12 +422,15 @@ class Parser:
             cache_target = ('weibo', weibo_id(source) or source)
         elif platform == 'instagram':
             cache_target = ('instagram', instagram_shortcode(source) or source)
+        elif platform == 'youtube':
+            cache_target = ('youtube', youtube_id(source) or source)
         else:
             cache_target = video_id(source) or source
         auth_fingerprint = '\0'.join((
             cfg.get('cookie', ''),
             cfg.get('weibo_cookie', ''),
             cfg.get('instagram_cookie', ''),
+            cfg.get('youtube_cookie', ''),
             cfg['user_agent'],
         ))
         key = (cache_target, hashlib.sha256(auth_fingerprint.encode()).hexdigest())
@@ -284,11 +454,17 @@ class Parser:
 
     async def _run(self, source, cfg):
         async with self.slots:
+            result = await self._run_platform(source, cfg)
+            return ensure_audio_options(result)
+
+    async def _run_platform(self, source, cfg):
             platform = detect_platform(source)
             if platform == 'weibo':
                 return await parse_weibo(self.network, source, cfg)
             if platform == 'instagram':
                 return await parse_instagram(self.network, source, cfg)
+            if platform == 'youtube':
+                return await parse_youtube(self.network, source, cfg)
             # The share site serves usable hydration data to mobile clients; desktop
             # requests can receive a verification page instead of the same payload.
             share_cfg = cfg | {'user_agent': SHARE_USER_AGENT}
@@ -357,16 +533,35 @@ class Parser:
             return result
 
     async def _probe_best(self, result, cfg):
-        # Share hydration exposes only a small subset. The public mobile feed can
-        # supply all codec/bitrate renditions; match the requested ID exactly,
-        # since the same response also contains unrelated recommendations.
-        if result['videos']:
+        # Share hydration exposes only a small subset (and omits Live Photo videos /
+        # native album audio / full-res download_url_list). The public mobile feed supplies them.
+        if result['videos'] or result['images']:
             await self._extra_renditions(result, cfg)
         resources = [v for v in result['videos'] if v.get('via_playback_endpoint')]
         async def probe(resource):
             async with self.probe_slots:
                 await self._probe_resource(resource, cfg)
         await asyncio.gather(*(probe(resource) for resource in resources))
+        # Promote any playback redirect that actually resolved to an audio-only track (e.g. photo note BGM).
+        result.setdefault('audios', [])
+        seen_audio = {a['url'] for a in result['audios']}
+        kept_videos = []
+        for v in result['videos']:
+            if v.get('_is_audio_redirect'):
+                ext = v.get('_audio_ext') or 'mp3'
+                if v['url'] not in seen_audio:
+                    seen_audio.add(v['url'])
+                    codec = {'mp3': 'MP3', 'm4a': 'AAC', 'ogg': 'OGG', 'webm': 'Opus'}.get(ext, ext.upper())
+                    result['audios'].append({
+                        'url': v['url'], 'backup_urls': [], 'width': 0, 'height': 0,
+                        'bitrate': 0, 'size_bytes': v.get('size_bytes', 0),
+                        'codec': codec, 'gear': 'native_audio', 'ext': ext,
+                        'item_label': f'原生配乐 ({ext.upper()}·直下)',
+                        'extract_audio': False, 'multi_clip': False,
+                    })
+                continue
+            kept_videos.append(v)
+        result['videos'] = kept_videos
         # Unreachable optional source candidates must not displace a usable file.
         result['videos'] = [v for v in result['videos']
             if v.get('gear') not in ('source_candidate', 'playback_candidate', '1080_candidate') or v.get('dimensions_verified')]
@@ -383,7 +578,8 @@ class Parser:
         result['videos'].sort(key=lambda v: (v['width'] * v['height'], v['bitrate'], v['size_bytes']), reverse=True)
         if any(v.get('gear') == 'source_candidate' and not v.get('dimensions_verified') for v in resources):
             result['quality_note'] = '高清源入口本次未能验证，已保留其他可用档位；可点击强制刷新重试。'
-        if not result['videos'] and not result['images']:
+        result['media_type'] = 'mixed' if (result['videos'] and result['images']) else ('images' if result['images'] else 'video')
+        if not result['videos'] and not result['images'] and not result.get('audios'):
             raise ValueError('本次没有可验证的视频资源，请刷新重试')
 
     async def _extra_renditions(self, result, cfg):
@@ -397,6 +593,8 @@ class Parser:
             if not items:
                 raise ValueError('详情未返回指定作品')
             seen = {v['url'] for v in result['videos']}
+            seen_audio = {a['url'] for a in result.get('audios') or []}
+            result.setdefault('audios', [])
             for item in items:
                 try:
                     extra = normalize(item, result['source_url'], result['final_url'])
@@ -406,6 +604,15 @@ class Parser:
                     if resource['url'] not in seen:
                         result['videos'].append(resource)
                         seen.add(resource['url'])
+                for audio in extra.get('audios') or []:
+                    if audio['url'] not in seen_audio:
+                        result['audios'].append(audio)
+                        seen_audio.add(audio['url'])
+                if extra.get('images') and len(extra['images']) >= len(result['images']):
+                    extra_pixels = sum(im['width'] * im['height'] for im in extra['images'])
+                    curr_pixels = sum(im['width'] * im['height'] for im in result['images'])
+                    if extra_pixels > curr_pixels:
+                        result['images'] = extra['images']
             result['rendition_note'] = ('已合并平台多个客户端返回的档位；平台响应可能因环境变化。' if len(items) > 1 else '部分补充画质接口暂不可用，已列出获取到的档位，可刷新重试。')
         except Exception:
             result['rendition_note'] = '补充画质接口暂不可用，当前列出已获取的全部档位，可刷新重试。'
@@ -459,6 +666,17 @@ class Parser:
                 if size.isdigit():
                     resource['size_bytes'] = int(size)
                 final_url = str(response.url)
+                content_type = (response.headers.get('content-type') or '').lower()
+                audio_ext = _audio_ext_from_url(final_url)
+                if not audio_ext and content_type.startswith('audio/'):
+                    audio_ext = 'mp3' if 'mpeg' in content_type else ('m4a' if 'mp4' in content_type or 'aac' in content_type else 'ogg')
+                if audio_ext:
+                    resource['_is_audio_redirect'] = True
+                    resource['_audio_ext'] = audio_ext
+                    resource['url'] = final_url
+                    await response.aclose()
+                    response = None
+                    return
                 await response.aclose()
                 response = None
                 size = resource['size_bytes']

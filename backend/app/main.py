@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from . import storage
 from .downloader import Downloads
 from .network import Network
-from .parser import Parser
+from .parser import Parser, ensure_audio_options
 
 
 @asynccontextmanager
@@ -83,14 +83,16 @@ class Settings(BaseModel):
     cookie: str | None = Field(default=None, max_length=20000)
     weibo_cookie: str | None = Field(default=None, max_length=20000)
     instagram_cookie: str | None = Field(default=None, max_length=20000)
+    youtube_cookie: str | None = Field(default=None, max_length=20000)
     user_agent: str = Field(default=storage.DEFAULT['user_agent'], min_length=10, max_length=1000)
 
 
 def public_result(result):
-    public = {k: v for k, v in result.items() if k not in ('videos', 'images', 'cover_url')}
-    for kind in ('videos', 'images'):
-        public[kind] = [{k: v for k, v in resource.items() if k not in ('url', 'backup_urls', 'preview_url')}
-                        for resource in result[kind]]
+    public = {k: v for k, v in result.items() if k not in ('videos', 'audios', 'images', 'cover_url')}
+    for kind in ('videos', 'audios', 'images'):
+        public[kind] = [{k: v for k, v in resource.items()
+                         if k not in ('url', 'backup_urls', 'preview_url', 'audio_url', 'audio_backup_urls')}
+                        for resource in (result.get(kind) or [])]
     public['has_cover'] = bool(result.get('cover_url'))
     return public
 
@@ -124,6 +126,21 @@ async def parse(req: ParseRequest):
             resource['label'] += f" · {resource['size_bytes'] / 1048576:.2f} MB"
         if resource['width'] and resource['height']:
             resource['label'] += ' · ' + ('文件实测' if resource.get('dimensions_verified') else '平台标称')
+    ensure_audio_options(result)
+    for index, resource in enumerate(result['audios']):
+        resource['id'] = f'a{index}'
+        ext_tag = (resource.get('ext') or 'm4a').upper()
+        item_label = resource.get('item_label') or f'纯音频 ({ext_tag})'
+        parts = [item_label]
+        if resource.get('codec') and resource['codec'] != '未知':
+            parts.append(resource['codec'])
+        if resource.get('bitrate'):
+            parts.append(f"{round(resource['bitrate'] / 1000)} kbps")
+        if index == 0 and not resource.get('multi_clip'):
+            parts.append('推荐')
+        if resource.get('size_bytes'):
+            parts.append(f"{resource['size_bytes'] / 1048576:.2f} MB")
+        resource['label'] = ' · '.join(parts)
     for index, resource in enumerate(result['images']):
         resource['id'] = f'i{index}'
         resource['label'] = f'图片 {index + 1}'
@@ -149,10 +166,10 @@ def get_result(ident):
 @app.post('/api/download')
 async def download(req: DownloadRequest):
     result = get_result(req.result_id)
-    for kind in ('videos', 'images'):
-        for resource in result[kind]:
+    for kind, media_kind in (('videos', 'video'), ('audios', 'audio'), ('images', 'image')):
+        for resource in (result.get(kind) or []):
             if resource['id'] == req.resource_id:
-                return app.state.downloads.create(result, resource, 'video' if kind == 'videos' else 'image', storage.config())
+                return app.state.downloads.create(result, resource, media_kind, storage.config())
     raise HTTPException(404, '未找到媒体档位')
 
 
@@ -224,7 +241,8 @@ async def settings():
     return {'download_dir': cfg['download_dir'], 'resolved_download_dir': cfg['resolved_download_dir'],
             'user_agent': cfg['user_agent'], 'has_cookie': bool(cfg['cookie']),
             'has_weibo_cookie': bool(cfg.get('weibo_cookie')),
-            'has_instagram_cookie': bool(cfg.get('instagram_cookie'))}
+            'has_instagram_cookie': bool(cfg.get('instagram_cookie')),
+            'has_youtube_cookie': bool(cfg.get('youtube_cookie'))}
 
 
 @app.put('/api/settings')
@@ -241,6 +259,11 @@ async def update_settings(req: Settings):
             values.get(key, '').encode('ascii')
         except UnicodeEncodeError:
             raise ValueError('Cookie 和 User-Agent 必须为浏览器请求头中的 ASCII 内容') from None
+    if 'youtube_cookie' in values:
+        try:
+            values['youtube_cookie'].encode('ascii')
+        except UnicodeEncodeError:
+            raise ValueError('YouTube Cookie 必须为 ASCII 内容（支持请求头 Cookie 或 Netscape cookies.txt）') from None
     storage.save_config(values)
     app.state.parser.clear()
     app.state.results.clear()

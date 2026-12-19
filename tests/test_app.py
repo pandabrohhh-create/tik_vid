@@ -389,6 +389,7 @@ def test_gallery_preview_uses_only_registered_image(local):
             return httpx.Response(200, content=b'\x89PNG\r\n\x1a\n' + bytes(32), request=httpx.Request('GET', url))
         app.state.network.open = fake_open
         parsed = client.post('/api/parse', json={'text': SOURCE}).json()
+        called.clear()
         resource = parsed['images'][0]
         response = client.get(f"/api/preview/{parsed['id']}/{resource['id']}")
         assert response.status_code == 200
@@ -546,11 +547,232 @@ def test_per_platform_cookie_isolation():
 def test_settings_redacts_all_platform_cookies(local):
     with TestClient(app) as client:
         res = client.put('/api/settings', json=storage.DEFAULT | {
-            'cookie': 'dy=secret1', 'weibo_cookie': 'wb=secret2', 'instagram_cookie': 'baretoken3'
+            'cookie': 'dy=secret1', 'weibo_cookie': 'wb=secret2',
+            'instagram_cookie': 'baretoken3', 'youtube_cookie': 'SAPISID=ytsecret4'
         })
         assert res.status_code == 200
         visible = res.json()
-        assert visible['has_cookie'] and visible['has_weibo_cookie'] and visible['has_instagram_cookie']
+        assert (visible['has_cookie'] and visible['has_weibo_cookie']
+                and visible['has_instagram_cookie'] and visible['has_youtube_cookie'])
         dumped = json.dumps(visible)
-        assert 'secret1' not in dumped and 'secret2' not in dumped and 'baretoken3' not in dumped
+        assert 'secret1' not in dumped and 'secret2' not in dumped and 'baretoken3' not in dumped and 'ytsecret4' not in dumped
         assert storage.config()['instagram_cookie'] == 'sessionid=baretoken3'
+        assert storage.config()['youtube_cookie'] == 'SAPISID=ytsecret4'
+
+
+def test_youtube_url_and_8k_to_low_res_normalization():
+    from backend.app.main import public_result
+    from backend.app.youtube import normalize_youtube, youtube_id
+
+    test_url = 'https://www.youtube.com/watch?v=bze5bt2K6uE&list=RDbze5bt2K6uE&start_radio=1'
+    assert youtube_id(test_url) == 'bze5bt2K6uE'
+    assert youtube_id('https://youtu.be/bze5bt2K6uE?si=abc') == 'bze5bt2K6uE'
+    assert youtube_id('https://www.youtube.com/shorts/bze5bt2K6uE') == 'bze5bt2K6uE'
+    assert youtube_id('https://music.youtube.com/watch?v=bze5bt2K6uE') == 'bze5bt2K6uE'
+    assert extract_url(f'分享一个8K视频 {test_url}') == test_url
+
+    sample_info = {
+        'id': 'bze5bt2K6uE',
+        'title': '8K HDR Demo Video',
+        'uploader': 'Demo Channel',
+        'thumbnail': 'https://i.ytimg.com/vi/bze5bt2K6uE/maxresdefault.jpg',
+        'formats': [
+            # Audio tracks
+            {'format_id': '140', 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a.40.2', 'abr': 128, 'filesize': 3_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=140'},
+            {'format_id': '251', 'ext': 'webm', 'vcodec': 'none', 'acodec': 'opus', 'abr': 160, 'filesize': 3_500_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=251'},
+            # 8K AV1 & 8K VP9
+            {'format_id': '571', 'ext': 'mp4', 'vcodec': 'av01.0.16M.08', 'acodec': 'none', 'width': 7680, 'height': 4320, 'fps': 60, 'vbr': 45000, 'filesize': 900_000_000, 'dynamic_range': 'HDR10', 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=571'},
+            {'format_id': '272', 'ext': 'webm', 'vcodec': 'vp9', 'acodec': 'none', 'width': 7680, 'height': 4320, 'fps': 60, 'vbr': 50000, 'filesize': 950_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=272'},
+            # 4K / 2K / 1080p / 720p / 480p / 360p muxed / 144p
+            {'format_id': '315', 'ext': 'webm', 'vcodec': 'vp9', 'acodec': 'none', 'width': 3840, 'height': 2160, 'fps': 60, 'vbr': 18000, 'filesize': 350_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=315'},
+            {'format_id': '308', 'ext': 'webm', 'vcodec': 'vp9', 'acodec': 'none', 'width': 2560, 'height': 1440, 'fps': 60, 'vbr': 9000, 'filesize': 180_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=308'},
+            {'format_id': '137', 'ext': 'mp4', 'vcodec': 'avc1.640028', 'acodec': 'none', 'width': 1920, 'height': 1080, 'fps': 30, 'vbr': 4000, 'filesize': 80_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=137'},
+            {'format_id': '136', 'ext': 'mp4', 'vcodec': 'avc1.4d401f', 'acodec': 'none', 'width': 1280, 'height': 720, 'fps': 30, 'vbr': 2000, 'filesize': 40_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=136'},
+            {'format_id': '135', 'ext': 'mp4', 'vcodec': 'avc1.4d401e', 'acodec': 'none', 'width': 854, 'height': 480, 'fps': 30, 'vbr': 800, 'filesize': 16_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=135'},
+            {'format_id': '18', 'ext': 'mp4', 'vcodec': 'avc1.42001E', 'acodec': 'mp4a.40.2', 'width': 640, 'height': 360, 'fps': 30, 'tbr': 500, 'filesize': 10_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=18'},
+            {'format_id': '160', 'ext': 'mp4', 'vcodec': 'avc1.4d400c', 'acodec': 'none', 'width': 256, 'height': 144, 'fps': 30, 'vbr': 100, 'filesize': 2_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=160'},
+        ],
+    }
+    result = normalize_youtube(sample_info, test_url, 'https://www.youtube.com/watch?v=bze5bt2K6uE')
+    assert result['platform'] == 'youtube'
+    heights = [v['height'] for v in result['videos']]
+    # Highest is 8K (4320), all lower tiers down to 144p are preserved
+    assert heights[0] == 4320
+    assert {4320, 2160, 1440, 1080, 720, 480, 360, 144}.issubset(set(heights))
+    # 8K MP4 pairs with M4A -> mp4; 8K WebM pairs with Opus -> webm; 360p muxed has no audio_url
+    av1_8k = next(v for v in result['videos'] if v['gear'] == '571')
+    vp9_8k = next(v for v in result['videos'] if v['gear'] == '272')
+    muxed_360 = next(v for v in result['videos'] if v['gear'] == '18')
+    assert av1_8k['ext'] == 'mp4' and av1_8k['audio_url'].endswith('itag=140') and 'HDR' in av1_8k['item_label']
+    assert vp9_8k['ext'] == 'webm' and vp9_8k['audio_url'].endswith('itag=251')
+    assert not muxed_360['needs_mux'] and 'audio_url' not in muxed_360
+    # Upstream audio_url must not leak through public_result
+    pub = public_result(result)
+    assert all('audio_url' not in v and 'url' not in v for v in pub['videos'])
+
+
+def test_youtube_cookie_isolation_and_dual_stream_mux(local, monkeypatch):
+    async def scenario():
+        observed = []
+        WEBM = b'\x1a\x45\xdf\xa3' + b'\x00' * 1024
+        def handler(req):
+            observed.append((req.url.host, req.headers.get('cookie'), req.headers.get('referer')))
+            if 'audio' in str(req.url):
+                return httpx.Response(200, content=WEBM)
+            return httpx.Response(200, content=WEBM)
+        network = Network(httpx.MockTransport(handler), check_dns=False)
+        cfg = storage.DEFAULT | {'youtube_cookie': 'SAPISID=yt_secret'}
+        for url in ('https://www.youtube.com/watch?v=bze5bt2K6uE', 'https://rr1---sn-a.googlevideo.com/videoplayback?v=1'):
+            r = await network.open(url, cfg, media=True)
+            await r.aclose()
+        assert observed == [
+            ('www.youtube.com', 'SAPISID=yt_secret', 'https://www.youtube.com/'),
+            ('rr1---sn-a.googlevideo.com', None, 'https://www.youtube.com/'),
+        ]
+
+        # Test dual-stream download + mux path using a stubbed muxer
+        downloader = Downloads(network)
+        monkeypatch.setattr('backend.app.downloader.find_ffmpeg', lambda: 'fake-ffmpeg')
+        async def fake_mux(ffmpeg_path, v_part, a_part, out_part, out_ext):
+            assert ffmpeg_path == 'fake-ffmpeg' and v_part.is_file() and a_part.is_file()
+            out_part.write_bytes(v_part.read_bytes() + a_part.read_bytes())
+        monkeypatch.setattr(downloader, '_mux_media', fake_mux)
+        result = {'title': 'YouTube 8K', 'source_url': 'https://www.youtube.com/watch?v=bze5bt2K6uE'}
+        resource = {
+            'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?video=1',
+            'audio_url': 'https://rr1---sn-a.googlevideo.com/videoplayback?audio=1',
+            'ext': 'webm', 'width': 7680, 'height': 4320, 'label': '8K (WEBM)',
+        }
+        job = downloader.create(result, resource, 'video', storage.config())
+        await asyncio.gather(*list(downloader.tasks.values()))
+        assert job['state'] == 'completed'
+        assert job['filename'].endswith('.webm')
+        assert job['verified_media'] == {'width': 7680, 'height': 4320}
+        # Temp .part files must be cleaned up
+        dl_dir = local / 'downloads'
+        assert not list(dl_dir.glob('*.part'))
+        await network.close()
+    asyncio.run(scenario())
+
+
+def test_youtube_native_audio_only_options_and_download(local):
+    from backend.app.main import public_result
+    from backend.app.youtube import normalize_youtube
+
+    sample_info = {
+        'id': 'bze5bt2K6uE',
+        'title': 'Audio Demo',
+        'uploader': 'Demo Channel',
+        'formats': [
+            {'format_id': '140', 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a.40.2', 'abr': 128, 'filesize': 3_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=140'},
+            {'format_id': '251', 'ext': 'webm', 'vcodec': 'none', 'acodec': 'opus', 'abr': 160, 'filesize': 3_500_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=251'},
+            {'format_id': '137', 'ext': 'mp4', 'vcodec': 'avc1.640028', 'acodec': 'none', 'width': 1920, 'height': 1080, 'fps': 30, 'vbr': 4000, 'filesize': 80_000_000, 'url': 'https://rr1---sn-a.googlevideo.com/videoplayback?itag=137'},
+        ],
+    }
+    result = normalize_youtube(sample_info, 'https://youtu.be/bze5bt2K6uE', 'https://www.youtube.com/watch?v=bze5bt2K6uE')
+    assert len(result['audios']) == 2
+    assert result['audios'][0]['codec'] == 'Opus' and result['audios'][0]['ext'] == 'webm' and not result['audios'][0]['extract_audio']
+    assert result['audios'][1]['codec'] == 'AAC' and result['audios'][1]['ext'] == 'm4a' and not result['audios'][1]['extract_audio']
+    pub = public_result(result)
+    assert len(pub['audios']) == 2 and all('url' not in a for a in pub['audios'])
+
+    async def scenario():
+        M4A = b'\x00\x00\x00\x20ftypM4A ' + b'\x00' * 1024
+        network = Network(httpx.MockTransport(lambda req: httpx.Response(200, content=M4A)), check_dns=False)
+        downloader = Downloads(network)
+        job = downloader.create(result, result['audios'][1], 'audio', storage.config())
+        await asyncio.gather(*list(downloader.tasks.values()))
+        assert job['state'] == 'completed'
+        assert job['filename'].endswith('.m4a')
+        assert (local / job['filename']).read_bytes() == M4A
+        await network.close()
+    asyncio.run(scenario())
+
+
+def test_video_audio_only_extraction_and_api_parse(local, monkeypatch):
+    from backend.app.parser import ensure_audio_options
+
+    async def fake_page(url, cfg, **kwargs):
+        return url, page()
+
+    with TestClient(app) as client:
+        app.state.network.page = fake_page
+        res = client.post('/api/parse', json={'text': SOURCE})
+        assert res.status_code == 200
+        payload = res.json()
+        assert len(payload['audios']) == 1
+        audio = payload['audios'][0]
+        assert audio['id'] == 'a0' and audio['extract_audio'] is True
+        assert '纯音频' in audio['label'] and 'url' not in audio
+
+    # Pure image album must NOT synthesize audio options
+    album = normalize({'aweme_id': IDENT, 'images': [{'url_list': ['https://a.douyinpic.com/image.webp']}]}, SOURCE, SOURCE)
+    ensure_audio_options(album)
+    assert album['audios'] == []
+
+    # Test ffmpeg audio extraction path with stubbed extractor
+    async def scenario():
+        M4A = b'\x00\x00\x00\x20ftypM4A ' + b'\x00' * 512
+        network = Network(httpx.MockTransport(lambda req: httpx.Response(200, content=MP4)), check_dns=False)
+        downloader = Downloads(network)
+        monkeypatch.setattr('backend.app.downloader.find_ffmpeg', lambda: 'fake-ffmpeg')
+        async def fake_extract(ffmpeg_path, video_part, directory, job_id, src_ext, temp_files):
+            assert ffmpeg_path == 'fake-ffmpeg' and video_part.is_file() and src_ext == 'mp4'
+            out_part = directory / (job_id + '.audio.m4a')
+            temp_files.append(out_part)
+            out_part.write_bytes(M4A)
+            return out_part, 'm4a'
+        monkeypatch.setattr(downloader, '_extract_audio', fake_extract)
+        result = ensure_audio_options(normalize(item(), SOURCE, SOURCE))
+        job = downloader.create(result, result['audios'][0], 'audio', storage.config())
+        await asyncio.gather(*list(downloader.tasks.values()))
+        assert job['state'] == 'completed'
+        assert job['filename'].endswith('.m4a')
+        assert (local / job['filename']).read_bytes() == M4A
+        assert not list((local / 'downloads').glob('*.part'))
+        await network.close()
+    asyncio.run(scenario())
+
+
+def test_douyin_livephoto_note_routes_mp3_to_audios_and_extracts_live_video(local):
+    note_item = {
+        'aweme_id': IDENT,
+        'desc': '实况图集测试',
+        'author': {'nickname': '作者'},
+        'video': {
+            'width': 720, 'height': 720,
+            'play_addr': {'url_list': ['https://lf9-music-east.douyinstatic.com/obj/ies-music-hj/123456.mp3']},
+        },
+        'images': [{
+            'width': 2100, 'height': 4096,
+            'download_url_list': ['https://p3-pc-sign.douyinpic.com/img1.webp'],
+            'video': {
+                'width': 720, 'height': 1404,
+                'play_addr': {'width': 720, 'height': 1404, 'data_size': 398654, 'url_list': [CDN + '?live=1']},
+            },
+        }],
+        'music': {
+            'play_url': {'url_list': ['https://lf9-music-east.douyinstatic.com/obj/ies-music-hj/123456.mp3']},
+        },
+    }
+    result = normalize(note_item, SOURCE, SOURCE)
+    assert result['media_type'] == 'mixed'
+    assert len(result['images']) == 1
+    assert len(result['videos']) == 1 and result['videos'][0]['gear'] == 'livephoto' and result['videos'][0]['url'] == CDN + '?live=1'
+    assert len(result['audios']) == 1 and result['audios'][0]['ext'] == 'mp3' and not result['audios'][0]['extract_audio']
+
+    async def scenario():
+        MP3 = b'ID3\x04\x00\x00\x00\x00\x00\x00' + b'\x00' * 256
+        def handler(req):
+            if str(req.url).endswith('.mp3'):
+                return httpx.Response(200, content=MP3)
+            return httpx.Response(200, content=MP4)
+        network = Network(httpx.MockTransport(handler), check_dns=False)
+        downloader = Downloads(network)
+        job_a = downloader.create(result, result['audios'][0], 'audio', storage.config())
+        job_v = downloader.create(result, result['videos'][0], 'video', storage.config())
+        await asyncio.gather(*list(downloader.tasks.values()))
+        assert job_a['state'] == 'completed' and job_a['filename'].endswith('.mp3')
+        assert job_v['state'] == 'completed' and job_v['filename'].endswith('.mp4')
+        await network.close()
+    asyncio.run(scenario())
